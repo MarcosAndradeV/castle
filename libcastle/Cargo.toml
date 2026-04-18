@@ -1,0 +1,15 @@
+[package]
+name = "libcastle"
+edition = "2024"
+version.workspace = true
+default-run = "cli"
+
+[[bin]]
+name = "cli"
+path = "bin/cli.rs"
+
+[dependencies]
+anyhow = "1.0.102"
+lex-just-parse = { git = "https://github.com/MarcosAndradeV/lex-just-parse/", version = "0.1.1" }
+wasm-encoder = "0.247.0"
+wasmtime = "41.0.4"
