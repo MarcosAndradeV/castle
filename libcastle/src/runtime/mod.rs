@@ -12,6 +12,26 @@ pub fn run(wasm_bytes: Vec<u8>) -> Result<()> {
     linker.func_wrap("core", "print", |param: i64| {
         println!("{param}");
     })?;
+    linker.func_wrap(
+        "core",
+        "print_string",
+        |mut caller: Caller<'_, ()>, param: i64| {
+            if let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) {
+                let data = mem.data(&caller);
+                let ptr = param as usize;
+                if ptr + 4 <= data.len() {
+                    let len = u32::from_le_bytes(data[ptr..ptr + 4].try_into().unwrap()) as usize;
+                    if ptr + 4 + len <= data.len() {
+                        if let Ok(s) = std::str::from_utf8(&data[ptr + 4..ptr + 4 + len]) {
+                            println!("{}", s);
+                            return;
+                        }
+                    }
+                }
+            }
+            println!("{param}");
+        },
+    )?;
 
     // All wasm objects operate within the context of a "store". Each
     // `Store` has a type parameter to store host-specific data

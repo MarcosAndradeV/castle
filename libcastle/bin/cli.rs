@@ -20,7 +20,7 @@ fn main() -> Result<()> {
 
     let wasm_bytes = compiler::compile_wasm_module(&module).map_err(|e| anyhow::anyhow!(e))?;
 
-    if cfg!(debug_assertions) {
+    if false && cfg!(debug_assertions) {
         std::fs::write("output.wasm", &wasm_bytes).expect("Failed to write to disk");
         println!("Successfully compiled binary to output.wasm!");
     }

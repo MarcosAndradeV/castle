@@ -32,6 +32,7 @@ struct CompilerContext {
     function_map: HashMap<String, u32>,
     scopes: Vec<HashMap<String, VariableInfo>>,
     next_local_index: u32,
+    next_data_offset: u32,
 }
 
 impl CompilerContext {
@@ -49,8 +50,20 @@ impl CompilerContext {
             function_map: HashMap::new(),
             scopes: vec![HashMap::new()],
             next_local_index: 0,
+            next_data_offset: 0,
         };
+
+        ctx.memory.memory(wasm_encoder::MemoryType {
+            minimum: 1, // 1 page = 64KB
+            maximum: None,
+            memory64: false,
+            shared: false,
+            page_size_log2: None,
+        });
+        ctx.exports.export("memory", ExportKind::Memory, 0);
+
         ctx.add_imported_function("core", "print", [ValType::I64], []);
+        ctx.add_imported_function("core", "print_string", [ValType::I64], []);
         ctx.add_exported_function("main", [], []);
         ctx
     }
@@ -116,6 +129,7 @@ impl CompilerContext {
             function_map: _,
             scopes: _,
             next_local_index,
+            next_data_offset: _,
         } = self;
 
         let mut main_function = Function::new(if next_local_index > 0 {
@@ -246,18 +260,34 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             ctx.emit(Instruction::LocalGet(local_index));
             Ok(castle_type)
         }
-        ast::Expr::String(string_literal) => todo!(),
-        ast::Expr::Integer(integer_literal) => {
-            match integer_literal.kind {
-                ast::IntegerKind::Int(i) => {
-                    ctx.emit(Instruction::I64Const(i as _));
-                }
-                ast::IntegerKind::Int64(_) => todo!(),
-                ast::IntegerKind::UInt(_) => todo!(),
-                ast::IntegerKind::UInt64(_) => todo!(),
-            }
-            Ok(ast::Type::Void)
+        ast::Expr::String(string_literal) => {
+            let src = string_literal.token.unescape();
+            let bytes = src.as_bytes();
+            let len = bytes.len() as u32;
+
+            let mut payload = Vec::with_capacity(4 + bytes.len());
+            payload.extend_from_slice(&len.to_le_bytes());
+            payload.extend_from_slice(bytes);
+
+            ctx.data.active(
+                0,
+                &wasm_encoder::ConstExpr::i32_const(ctx.next_data_offset as i32),
+                payload,
+            );
+            ctx.emit(Instruction::I64Const(ctx.next_data_offset as i64));
+
+            ctx.next_data_offset += 4 + len;
+            Ok(ast::Type::Primitive(ast::Primitive::String))
         }
+        ast::Expr::Integer(integer_literal) => match integer_literal.kind {
+            ast::IntegerKind::Int(i) => {
+                ctx.emit(Instruction::I64Const(i as _));
+                Ok(ast::Type::Primitive(ast::Primitive::Int64))
+            }
+            ast::IntegerKind::Int64(_) => todo!(),
+            ast::IntegerKind::UInt(_) => todo!(),
+            ast::IntegerKind::UInt64(_) => todo!(),
+        },
         ast::Expr::Bool(bool_literal) => todo!(),
         ast::Expr::Array(array_expr) => todo!(),
         ast::Expr::Call(call_expr) => todo!(),
@@ -268,26 +298,56 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
         ast::Expr::Binary(binary_expr) => {
             let left_type = compile_expr(ctx, &binary_expr.left)?;
             let right_type = compile_expr(ctx, &binary_expr.right)?;
-            
+
             let instr = match &left_type {
                 ast::Type::Primitive(prim) => match (prim, &binary_expr.op) {
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Add) => Instruction::I64Add,
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Sub) => Instruction::I64Sub,
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mul) => Instruction::I64Mul,
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Div) => Instruction::I64DivS,
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mod) => Instruction::I64RemS,
-                    
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Add) => Instruction::I64Add,
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Sub) => Instruction::I64Sub,
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mul) => Instruction::I64Mul,
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Div) => Instruction::I64DivU,
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mod) => Instruction::I64RemU,
-                    
-                    _ => return Err(format!("Unsupported binary operation {:?} for type {:?}", binary_expr.op, left_type)),
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Add) => {
+                        Instruction::I64Add
+                    }
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Sub) => {
+                        Instruction::I64Sub
+                    }
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mul) => {
+                        Instruction::I64Mul
+                    }
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Div) => {
+                        Instruction::I64DivS
+                    }
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mod) => {
+                        Instruction::I64RemS
+                    }
+
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Add) => {
+                        Instruction::I64Add
+                    }
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Sub) => {
+                        Instruction::I64Sub
+                    }
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mul) => {
+                        Instruction::I64Mul
+                    }
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Div) => {
+                        Instruction::I64DivU
+                    }
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mod) => {
+                        Instruction::I64RemU
+                    }
+
+                    _ => {
+                        return Err(format!(
+                            "Unsupported binary operation {:?} for type {:?}",
+                            binary_expr.op, left_type
+                        ));
+                    }
                 },
-                _ => return Err(format!("Cannot perform binary operation on type {:?}", left_type)),
+                _ => {
+                    return Err(format!(
+                        "Cannot perform binary operation on type {:?}",
+                        left_type
+                    ));
+                }
             };
-            
+
             ctx.emit(instr);
             Ok(left_type)
         }
