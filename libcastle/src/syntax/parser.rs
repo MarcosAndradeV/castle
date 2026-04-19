@@ -12,7 +12,7 @@ use crate::syntax::ast::{
     ArrayExpr, AssignExpr, AssignKind, AstModule, BinaryExpr, BlockStmt, CallExpr, Decl, Directive,
     Expr, ForEachStmt, ForStmt, FunctionDecl, FunctionParameter, FunctionSignature, Identifier,
     IfStmt, ImportDecl, IndexExpr, IntegerKind, IntegerLiteral, MemberExpr, MethodCallExpr, Op,
-    Precedence, Primitive, Stmt, StringLiteral, Type, UnaryExpr, VarDeclStmt, token_to_precedence,
+    Precedence, Primitive, Stmt, StringLiteral, BoolLiteral, Type, UnaryExpr, VarDeclStmt, token_to_precedence,
 };
 
 pub struct ModuleParser();
@@ -28,7 +28,7 @@ impl ModuleParser {
             )
         });
         let mut lex = Lexer::new(source.as_str())
-            .with_keywords(&["fn", "var", "import", "if", "else", "for", "return", "in"]);
+            .with_keywords(&["fn", "var", "import", "if", "else", "for", "return", "in", "true", "false"]);
         match parse_file(name.clone(), &mut lex).success() {
             Ok(ast) => Ok(ast),
             Err((last_lex, e)) => Err(anyhow!(
@@ -584,6 +584,14 @@ fn parse_prefix<'lex>(lex: RefLexer) -> Parser<Expr, ParserError> {
         TokenKind::StringLiteral => {
             let token = lex.next();
             let expr = Expr::String(StringLiteral { token });
+            Parser::Success(lex, expr)
+        }
+        TokenKind::Keyword if ptoken.source() == "true" || ptoken.source() == "false" => {
+            let token = lex.next();
+            let expr = Expr::Bool(BoolLiteral {
+                loc: token.loc,
+                value: token.source() == "true",
+            });
             Parser::Success(lex, expr)
         }
         TokenKind::OpenBracket => {

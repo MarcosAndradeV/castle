@@ -32,6 +32,7 @@ struct CompilerContext {
     function_map: HashMap<String, u32>,
     scopes: Vec<HashMap<String, VariableInfo>>,
     next_local_index: u32,
+    local_types: Vec<ValType>,
     next_data_offset: u32,
 }
 
@@ -50,6 +51,7 @@ impl CompilerContext {
             function_map: HashMap::new(),
             scopes: vec![HashMap::new()],
             next_local_index: 0,
+            local_types: Vec::new(),
             next_data_offset: 0,
         };
 
@@ -80,8 +82,13 @@ impl CompilerContext {
         &mut self,
         name: String,
         castle_type: ast::Type,
-        wasm_type: ValType,
     ) -> Result<u32, String> {
+        let wasm_type = match &castle_type {
+            ast::Type::Primitive(ast::Primitive::Bool) => ValType::I32,
+            ast::Type::Primitive(ast::Primitive::String) => ValType::I32,
+            _ => ValType::I64,
+        };
+        
         let scope = self.scopes.last_mut().ok_or("No active scope")?;
         if scope.contains_key(&name) {
             return Err(format!(
@@ -99,6 +106,7 @@ impl CompilerContext {
                 wasm_type,
             },
         );
+        self.local_types.push(wasm_type);
         Ok(local_index)
     }
 
@@ -129,14 +137,27 @@ impl CompilerContext {
             function_map: _,
             scopes: _,
             next_local_index,
+            local_types,
             next_data_offset: _,
         } = self;
 
-        let mut main_function = Function::new(if next_local_index > 0 {
-            vec![(next_local_index, ValType::I64)]
-        } else {
-            vec![]
-        });
+        let mut local_groups = Vec::new();
+        if !local_types.is_empty() {
+            let mut current_type = local_types[0];
+            let mut count = 1;
+            for t in &local_types[1..] {
+                if *t == current_type {
+                    count += 1;
+                } else {
+                    local_groups.push((count, current_type));
+                    current_type = *t;
+                    count = 1;
+                }
+            }
+            local_groups.push((count, current_type));
+        }
+
+        let mut main_function = Function::new(local_groups);
 
         for instr in main_instructions {
             main_function.instruction(&instr);
@@ -235,14 +256,53 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
             let local_idx = ctx.declare_var(
                 var_decl_stmt.name.source().to_string(),
                 final_type,
-                ValType::I64,
             )?;
             ctx.emit(Instruction::LocalSet(local_idx));
         }
         ast::Stmt::Return(expr) => todo!(),
         ast::Stmt::ForStmt(for_stmt) => todo!(),
         ast::Stmt::ForEach(for_each_stmt) => todo!(),
-        ast::Stmt::IfStmt(if_stmt) => todo!(),
+        ast::Stmt::IfStmt(if_stmt) => match if_stmt {
+            ast::IfStmt::If { cond, true_body } => {
+                let cond_type = compile_expr(ctx, cond)?;
+                if let ast::Type::Primitive(ast::Primitive::Bool) = cond_type {
+                    ctx.emit(Instruction::If(wasm_encoder::BlockType::Empty));
+                    
+                    ctx.push_scope();
+                    for s in &true_body.stmts {
+                        compile_stmt(ctx, s)?;
+                    }
+                    ctx.pop_scope();
+                    
+                    ctx.emit(Instruction::End);
+                } else {
+                    return Err("If condition must evaluate to a boolean".to_string());
+                }
+            }
+            ast::IfStmt::IfElse { cond, true_body, false_body } => {
+                let cond_type = compile_expr(ctx, cond)?;
+                if let ast::Type::Primitive(ast::Primitive::Bool) = cond_type {
+                    ctx.emit(Instruction::If(wasm_encoder::BlockType::Empty));
+                    
+                    ctx.push_scope();
+                    for s in &true_body.stmts {
+                        compile_stmt(ctx, s)?;
+                    }
+                    ctx.pop_scope();
+                    
+                    ctx.emit(Instruction::Else);
+                    ctx.push_scope();
+                    for s in &false_body.stmts {
+                        compile_stmt(ctx, s)?;
+                    }
+                    ctx.pop_scope();
+                    
+                    ctx.emit(Instruction::End);
+                } else {
+                    return Err("If condition must evaluate to a boolean".to_string());
+                }
+            }
+        },
     }
     Ok(())
 }
@@ -288,7 +348,11 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             ast::IntegerKind::UInt(_) => todo!(),
             ast::IntegerKind::UInt64(_) => todo!(),
         },
-        ast::Expr::Bool(bool_literal) => todo!(),
+        ast::Expr::Bool(bool_literal) => {
+            let val = if bool_literal.value { 1 } else { 0 };
+            ctx.emit(Instruction::I32Const(val));
+            Ok(ast::Type::Primitive(ast::Primitive::Bool))
+        }
         ast::Expr::Array(array_expr) => todo!(),
         ast::Expr::Call(call_expr) => todo!(),
         ast::Expr::Index(index_expr) => todo!(),
@@ -299,39 +363,53 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             let left_type = compile_expr(ctx, &binary_expr.left)?;
             let right_type = compile_expr(ctx, &binary_expr.right)?;
 
-            let instr = match &left_type {
+            let (instr, ret_type) = match &left_type {
                 ast::Type::Primitive(prim) => match (prim, &binary_expr.op) {
                     (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Add) => {
-                        Instruction::I64Add
+                        (Instruction::I64Add, left_type.clone())
                     }
                     (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Sub) => {
-                        Instruction::I64Sub
+                        (Instruction::I64Sub, left_type.clone())
                     }
                     (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mul) => {
-                        Instruction::I64Mul
+                        (Instruction::I64Mul, left_type.clone())
                     }
                     (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Div) => {
-                        Instruction::I64DivS
+                        (Instruction::I64DivS, left_type.clone())
                     }
                     (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mod) => {
-                        Instruction::I64RemS
+                        (Instruction::I64RemS, left_type.clone())
                     }
 
                     (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Add) => {
-                        Instruction::I64Add
+                        (Instruction::I64Add, left_type.clone())
                     }
                     (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Sub) => {
-                        Instruction::I64Sub
+                        (Instruction::I64Sub, left_type.clone())
                     }
                     (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mul) => {
-                        Instruction::I64Mul
+                        (Instruction::I64Mul, left_type.clone())
                     }
                     (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Div) => {
-                        Instruction::I64DivU
+                        (Instruction::I64DivU, left_type.clone())
                     }
                     (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mod) => {
-                        Instruction::I64RemU
+                        (Instruction::I64RemU, left_type.clone())
                     }
+
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Eq) => (Instruction::I64Eq, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::NotEq) => (Instruction::I64Ne, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Lt) => (Instruction::I64LtS, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::LtEq) => (Instruction::I64LeS, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Gt) => (Instruction::I64GtS, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::GtEq) => (Instruction::I64GeS, ast::Type::Primitive(ast::Primitive::Bool)),
+
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Eq) => (Instruction::I64Eq, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::NotEq) => (Instruction::I64Ne, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Lt) => (Instruction::I64LtU, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::LtEq) => (Instruction::I64LeU, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Gt) => (Instruction::I64GtU, ast::Type::Primitive(ast::Primitive::Bool)),
+                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::GtEq) => (Instruction::I64GeU, ast::Type::Primitive(ast::Primitive::Bool)),
 
                     _ => {
                         return Err(format!(
@@ -349,7 +427,7 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             };
 
             ctx.emit(instr);
-            Ok(left_type)
+            Ok(ret_type)
         }
         ast::Expr::Unary(unary_expr) => todo!(),
         ast::Expr::Assign(assign_expr) => {

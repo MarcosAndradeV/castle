@@ -1,0 +1,13 @@
+var x = 10;
+if x > 5 {
+    print(1);
+} else {
+    print(0);
+}
+
+if x == 10 {
+    var y = true;
+    if y {
+        print(2);
+    }
+}
