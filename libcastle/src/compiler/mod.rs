@@ -18,6 +18,14 @@ pub struct VariableInfo {
     pub wasm_type: ValType,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlBlock {
+    Loop,
+    Block,
+    If,
+    Else,
+}
+
 struct CompilerContext {
     module: Module,
     types: TypeSection,
@@ -34,6 +42,7 @@ struct CompilerContext {
     next_local_index: u32,
     local_types: Vec<ValType>,
     next_data_offset: u32,
+    control_stack: Vec<ControlBlock>,
 }
 
 impl CompilerContext {
@@ -53,6 +62,7 @@ impl CompilerContext {
             next_local_index: 0,
             local_types: Vec::new(),
             next_data_offset: 0,
+            control_stack: Vec::new(),
         };
 
         ctx.memory.memory(wasm_encoder::MemoryType {
@@ -68,6 +78,39 @@ impl CompilerContext {
         ctx.add_imported_function("core", "print_string", [ValType::I64], []);
         ctx.add_exported_function("main", [], []);
         ctx
+    }
+
+    fn push_control(&mut self, block: ControlBlock) {
+        self.control_stack.push(block);
+    }
+
+    fn pop_control(&mut self) -> Option<ControlBlock> {
+        self.control_stack.pop()
+    }
+
+    fn find_loop_depth(&self) -> Result<u32, String> {
+        let mut depth = 0;
+        for block in self.control_stack.iter().rev() {
+            if *block == ControlBlock::Loop {
+                return Ok(depth);
+            }
+            depth += 1;
+        }
+        Err("continue statement outside of a loop".to_string())
+    }
+
+    fn find_break_depth(&self) -> Result<u32, String> {
+        let mut depth = 0;
+        let mut loop_found = false;
+        for block in self.control_stack.iter().rev() {
+            if *block == ControlBlock::Loop {
+                loop_found = true;
+            } else if *block == ControlBlock::Block && loop_found {
+                return Ok(depth);
+            }
+            depth += 1;
+        }
+        Err("break statement outside of a loop".to_string())
     }
 
     fn push_scope(&mut self) {
@@ -88,7 +131,7 @@ impl CompilerContext {
             ast::Type::Primitive(ast::Primitive::String) => ValType::I32,
             _ => ValType::I64,
         };
-        
+
         let scope = self.scopes.last_mut().ok_or("No active scope")?;
         if scope.contains_key(&name) {
             return Err(format!(
@@ -139,6 +182,7 @@ impl CompilerContext {
             next_local_index,
             local_types,
             next_data_offset: _,
+            control_stack: _,
         } = self;
 
         let mut local_groups = Vec::new();
@@ -260,21 +304,83 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
             ctx.emit(Instruction::LocalSet(local_idx));
         }
         ast::Stmt::Return(expr) => todo!(),
-        ast::Stmt::ForStmt(for_stmt) => todo!(),
+        ast::Stmt::ForStmt(for_stmt) => match for_stmt {
+            ast::ForStmt::ForLoop(block_stmt) => {
+                ctx.emit(Instruction::Block(wasm_encoder::BlockType::Empty));
+                ctx.push_control(ControlBlock::Block);
+
+                ctx.emit(Instruction::Loop(wasm_encoder::BlockType::Empty));
+                ctx.push_control(ControlBlock::Loop);
+
+                ctx.push_scope();
+                for s in &block_stmt.stmts {
+                    compile_stmt(ctx, s)?;
+                }
+                ctx.pop_scope();
+
+                ctx.emit(Instruction::Br(0));
+
+                ctx.emit(Instruction::End);
+                ctx.pop_control();
+
+                ctx.emit(Instruction::End);
+                ctx.pop_control();
+            }
+            ast::ForStmt::ForCond { cond, body } => {
+                ctx.emit(Instruction::Block(wasm_encoder::BlockType::Empty));
+                ctx.push_control(ControlBlock::Block);
+
+                ctx.emit(Instruction::Loop(wasm_encoder::BlockType::Empty));
+                ctx.push_control(ControlBlock::Loop);
+
+                let cond_type = compile_expr(ctx, cond)?;
+                if let ast::Type::Primitive(ast::Primitive::Bool) = cond_type {
+                    ctx.emit(Instruction::I32Eqz);
+                    ctx.emit(Instruction::BrIf(1));
+
+                    ctx.push_scope();
+                    for s in &body.stmts {
+                        compile_stmt(ctx, s)?;
+                    }
+                    ctx.pop_scope();
+
+                    ctx.emit(Instruction::Br(0));
+
+                    ctx.emit(Instruction::End);
+                    ctx.pop_control();
+
+                    ctx.emit(Instruction::End);
+                    ctx.pop_control();
+                } else {
+                    return Err("For loop condition must evaluate to a boolean".to_string());
+                }
+            }
+            ast::ForStmt::ForEach(_) => todo!(),
+        },
         ast::Stmt::ForEach(for_each_stmt) => todo!(),
+        ast::Stmt::Break(_) => {
+            let depth = ctx.find_break_depth()?;
+            ctx.emit(Instruction::Br(depth));
+        }
+        ast::Stmt::Continue(_) => {
+            let depth = ctx.find_loop_depth()?;
+            ctx.emit(Instruction::Br(depth));
+        }
         ast::Stmt::IfStmt(if_stmt) => match if_stmt {
             ast::IfStmt::If { cond, true_body } => {
                 let cond_type = compile_expr(ctx, cond)?;
                 if let ast::Type::Primitive(ast::Primitive::Bool) = cond_type {
                     ctx.emit(Instruction::If(wasm_encoder::BlockType::Empty));
-                    
+                    ctx.push_control(ControlBlock::If);
+
                     ctx.push_scope();
                     for s in &true_body.stmts {
                         compile_stmt(ctx, s)?;
                     }
                     ctx.pop_scope();
-                    
+
                     ctx.emit(Instruction::End);
+                    ctx.pop_control();
                 } else {
                     return Err("If condition must evaluate to a boolean".to_string());
                 }
@@ -283,21 +389,23 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
                 let cond_type = compile_expr(ctx, cond)?;
                 if let ast::Type::Primitive(ast::Primitive::Bool) = cond_type {
                     ctx.emit(Instruction::If(wasm_encoder::BlockType::Empty));
-                    
+                    ctx.push_control(ControlBlock::If);
+
                     ctx.push_scope();
                     for s in &true_body.stmts {
                         compile_stmt(ctx, s)?;
                     }
                     ctx.pop_scope();
-                    
+
                     ctx.emit(Instruction::Else);
                     ctx.push_scope();
                     for s in &false_body.stmts {
                         compile_stmt(ctx, s)?;
                     }
                     ctx.pop_scope();
-                    
+
                     ctx.emit(Instruction::End);
+                    ctx.pop_control();
                 } else {
                     return Err("If condition must evaluate to a boolean".to_string());
                 }

@@ -9,10 +9,11 @@ use lex_just_parse::parser::*;
 use lex_just_parse::try_parse;
 
 use crate::syntax::ast::{
-    ArrayExpr, AssignExpr, AssignKind, AstModule, BinaryExpr, BlockStmt, CallExpr, Decl, Directive,
-    Expr, ForEachStmt, ForStmt, FunctionDecl, FunctionParameter, FunctionSignature, Identifier,
-    IfStmt, ImportDecl, IndexExpr, IntegerKind, IntegerLiteral, MemberExpr, MethodCallExpr, Op,
-    Precedence, Primitive, Stmt, StringLiteral, BoolLiteral, Type, UnaryExpr, VarDeclStmt, token_to_precedence,
+    ArrayExpr, AssignExpr, AssignKind, AstModule, BinaryExpr, BlockStmt, BoolLiteral, CallExpr,
+    Decl, Directive, Expr, ForEachStmt, ForStmt, FunctionDecl, FunctionParameter,
+    FunctionSignature, Identifier, IfStmt, ImportDecl, IndexExpr, IntegerKind, IntegerLiteral,
+    MemberExpr, MethodCallExpr, Op, Precedence, Primitive, Stmt, StringLiteral, Type, UnaryExpr,
+    VarDeclStmt, token_to_precedence,
 };
 
 pub struct ModuleParser();
@@ -27,8 +28,10 @@ impl ModuleParser {
                 e
             )
         });
-        let mut lex = Lexer::new(source.as_str())
-            .with_keywords(&["fn", "var", "import", "if", "else", "for", "return", "in", "true", "false"]);
+        let mut lex = Lexer::new(source.as_str()).with_keywords(&[
+            "fn", "var", "import", "if", "else", "for", "return", "in", "true", "false", "break",
+            "continue", "foreach",
+        ]);
         match parse_file(name.clone(), &mut lex).success() {
             Ok(ast) => Ok(ast),
             Err((last_lex, e)) => Err(anyhow!(
@@ -357,12 +360,9 @@ fn parse_stmt<'lex>(lex: RefLexer) -> Parser<Stmt, ParserError> {
             };
             Parser::Success(lex, stmt)
         }
-        TokenKind::Keyword if ptoken.source() == "for" => {
+        TokenKind::Keyword if ptoken.source() == "foreach" => {
             lex.next();
-            if lex.peek().kind == TokenKind::OpenCurly {
-                let (lex, body) = try_parse!(parse_block_stmt(lex));
-                return Parser::Success(lex, Stmt::ForStmt(ForStmt::ForLoop(body)));
-            } else if lex.peek().kind == TokenKind::Identifier {
+            if lex.peek().kind == TokenKind::Identifier {
                 let var_name = lex.next();
                 let peek = lex.peek();
                 if peek.kind == TokenKind::Keyword && peek.source() == "in" {
@@ -379,9 +379,34 @@ fn parse_stmt<'lex>(lex: RefLexer) -> Parser<Stmt, ParserError> {
                     );
                 }
             }
+            return Parser::Fail(
+                lex,
+                ParserError(format!("Expect Identifier: foreach statments must use this format `foreach x in xs`")),
+            );
+        }
+        TokenKind::Keyword if ptoken.source() == "for" => {
+            lex.next();
+            if lex.peek().kind == TokenKind::OpenCurly {
+                let (lex, body) = try_parse!(parse_block_stmt(lex));
+                return Parser::Success(lex, Stmt::ForStmt(ForStmt::ForLoop(body)));
+            }
             let (lex, cond) = try_parse!(parse_expr(lex));
             let (lex, body) = try_parse!(parse_block_stmt(lex));
             Parser::Success(lex, Stmt::ForStmt(ForStmt::ForCond { cond, body }))
+        }
+        TokenKind::Keyword if ptoken.source() == "break" => {
+            let token = lex.next();
+            if lex.peek().kind == TokenKind::SemiColon {
+                lex.next();
+            }
+            Parser::Success(lex, Stmt::Break(token.loc))
+        }
+        TokenKind::Keyword if ptoken.source() == "continue" => {
+            let token = lex.next();
+            if lex.peek().kind == TokenKind::SemiColon {
+                lex.next();
+            }
+            Parser::Success(lex, Stmt::Continue(token.loc))
         }
         TokenKind::Keyword if ptoken.source() == "return" => {
             lex.next();

@@ -49,6 +49,8 @@ pub enum Stmt {
     ForStmt(ForStmt),
     ForEach(ForEachStmt),
     IfStmt(IfStmt),
+    Break(Loc),
+    Continue(Loc),
 }
 
 impl Stmt {
@@ -62,6 +64,8 @@ impl Stmt {
             Stmt::ForStmt(for_stmt) => for_stmt.loc(),
             Stmt::ForEach(for_each_stmt) => for_each_stmt.loc(),
             Stmt::IfStmt(if_stmt) => if_stmt.loc(),
+            Stmt::Break(loc) => *loc,
+            Stmt::Continue(loc) => *loc,
             Self::Directive(Directive::Name(t)) => t.loc,
         }
     }
