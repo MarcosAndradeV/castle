@@ -1,6 +1,12 @@
 # castle
 
-A custom programming language (prototype).
+A custom programming language (prototype) compiling to WebAssembly (WASM).
+
+## Documentation
+
+- [Language Guide](docs/LANGUAGE_GUIDE.md): Overview of Castle syntax, data types, and features.
+- [Architecture Guide](docs/ARCHITECTURE.md): Details on the Lexer, Parser, and Compiler backend.
+- **Internal API:** Generate rustdoc for `libcastle` by running `cargo doc --no-deps --open`.
 
 ## Example Syntax
 

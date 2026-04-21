@@ -1,3 +1,8 @@
+//! Recursive descent parser for the Castle language.
+//!
+//! This module is responsible for taking a token stream from `lex_just_parse`
+//! and constructing an Abstract Syntax Tree (AST) defined in `ast.rs`.
+
 use anyhow::Result;
 use anyhow::anyhow;
 use std::fs;
@@ -16,6 +21,7 @@ use crate::syntax::ast::{
     VarDeclStmt, token_to_precedence,
 };
 
+/// High-level entry point for parsing Castle source code from a file.
 pub struct ModuleParser();
 
 impl ModuleParser {
@@ -53,6 +59,7 @@ impl std::fmt::Display for ParserError {
     }
 }
 
+/// Main parser loop that consumes top-level declarations to build an `AstModule`.
 pub fn parse_file<'lex>(name: String, mut lex: RefLexer) -> Parser<AstModule, ParserError> {
     let mut m = AstModule {
         name,

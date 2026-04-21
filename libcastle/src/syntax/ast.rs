@@ -1,7 +1,13 @@
+//! Abstract Syntax Tree (AST) definitions for the Castle language.
+//!
+//! This module contains all the data structures representing the parsed source code,
+//! including declarations, statements, expressions, and types.
+
 use std::fmt;
 
 use lex_just_parse::lexer::*;
 
+/// Represents the fundamental built-in data types in Castle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Primitive {
     Int,
@@ -12,6 +18,7 @@ pub enum Primitive {
     Bool,
 }
 
+/// Represents a type in Castle, which can be void, a primitive, or an array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
     Void,
@@ -19,12 +26,14 @@ pub enum Type {
     Array(Primitive),
 }
 
+/// Represents a complete Castle module (typically a single file).
 #[derive(Debug, Clone)]
 pub struct AstModule {
     pub name: String,
     pub decls: Vec<Decl>,
 }
 
+/// Represents top-level declarations in a Castle module.
 #[derive(Debug, Clone)]
 pub enum Decl {
     Directive(Token, Token),
@@ -38,6 +47,7 @@ pub enum Directive {
     Name(Token),
 }
 
+/// Represents executable statements within a function or block.
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Directive(Directive),
@@ -71,7 +81,7 @@ impl Stmt {
     }
 }
 
-/// import std::io
+/// Represents an import declaration (e.g., `import std::io`).
 #[derive(Debug, Clone)]
 pub struct ImportDecl {
     pub module_path: Vec<Token>,
@@ -96,6 +106,7 @@ pub struct FunctionSignature {
     pub return_type: Type,
 }
 
+/// Represents a function declaration, including its signature and body.
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
     pub is_rec: bool,
