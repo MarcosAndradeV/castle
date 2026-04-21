@@ -49,6 +49,7 @@ struct CompilerContext {
     functions: FunctionSection,
     exports: ExportSection,
     imports: ImportSection,
+    globals: wasm_encoder::GlobalSection,
     codes: CodeSection,
 
     main_instructions: Vec<Instruction<'static>>,
@@ -73,6 +74,7 @@ impl CompilerContext {
             functions: FunctionSection::new(),
             exports: ExportSection::new(),
             imports: ImportSection::new(),
+            globals: wasm_encoder::GlobalSection::new(),
             codes: CodeSection::new(),
             main_instructions: Vec::new(),
             scopes: vec![HashMap::new()],
@@ -93,16 +95,7 @@ impl CompilerContext {
             shared: false,
             page_size_log2: None,
         });
-        ctx.exports.export("string_storage", ExportKind::Memory, 0);
-
-        ctx.memory.memory(wasm_encoder::MemoryType {
-            minimum: 1, // 1 page = 64KB
-            maximum: None,
-            memory64: true,
-            shared: false,
-            page_size_log2: None,
-        });
-        ctx.exports.export("global_memory", ExportKind::Memory, 1);
+        ctx.exports.export("memory", ExportKind::Memory, 0);
 
         ctx.register_core_function(
             "print",
@@ -169,6 +162,13 @@ impl CompilerContext {
         self.scopes.pop();
     }
 
+    fn allocate_temp_local(&mut self, val_type: ValType) -> u32 {
+        let index = self.next_local_index;
+        self.next_local_index += 1;
+        self.local_types.push(val_type);
+        index
+    }
+
     fn declare_var(&mut self, name: String, castle_type: ast::Type) -> Result<u32> {
         let wasm_type = wasm_type(&castle_type);
 
@@ -209,6 +209,17 @@ impl CompilerContext {
     fn build(mut self) -> Module {
         self.add_exported_function("main", [], []);
 
+        // Define heap_ptr global starting right after static data, aligned to 8 bytes.
+        let heap_start = (self.next_data_offset + 7) & !7;
+        self.globals.global(
+            wasm_encoder::GlobalType {
+                val_type: ValType::I32,
+                mutable: true,
+                shared: false,
+            },
+            &wasm_encoder::ConstExpr::i32_const(heap_start as i32),
+        );
+
         let CompilerContext {
             mut module,
             types,
@@ -217,6 +228,7 @@ impl CompilerContext {
             functions,
             exports,
             imports,
+            globals,
             mut codes,
             main_instructions,
             scopes: _,
@@ -258,6 +270,7 @@ impl CompilerContext {
         module.section(&imports);
         module.section(&functions);
         module.section(&memory);
+        module.section(&globals);
         module.section(&exports);
         module.section(&codes);
         module.section(&data);
@@ -395,6 +408,7 @@ fn wasm_type(castle_type: &ast::Type) -> ValType {
         ast::Type::Primitive(ast::Primitive::String) => ValType::I32, // ptr to
         ast::Type::Primitive(ast::Primitive::Int | ast::Primitive::UInt) => ValType::I32,
         ast::Type::Primitive(ast::Primitive::Int64 | ast::Primitive::UInt64) => ValType::I64,
+        ast::Type::Array(_) => ValType::I32,
         t => todo!("Implement wasm_type for {t:?}"),
     }
 }
@@ -676,7 +690,61 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             ctx.emit(Instruction::I32Const(val));
             Ok(ast::Type::Primitive(ast::Primitive::Bool))
         }
-        ast::Expr::Array(array_expr) => todo!(),
+        ast::Expr::Array(array_expr) => {
+            if array_expr.elements.is_empty() {
+                return Err(anyhow!("Empty arrays are not supported yet"));
+            }
+
+            let size = 4 + array_expr.elements.len() * 4;
+            let ptr_local = ctx.allocate_temp_local(ValType::I32);
+
+            ctx.emit(Instruction::GlobalGet(0));
+            ctx.emit(Instruction::LocalSet(ptr_local));
+
+            ctx.emit(Instruction::GlobalGet(0));
+            ctx.emit(Instruction::I32Const(size as i32));
+            ctx.emit(Instruction::I32Add);
+            ctx.emit(Instruction::I32Const(7));
+            ctx.emit(Instruction::I32Add);
+            ctx.emit(Instruction::I32Const(-8));
+            ctx.emit(Instruction::I32And);
+            ctx.emit(Instruction::GlobalSet(0));
+
+            ctx.emit(Instruction::LocalGet(ptr_local));
+            ctx.emit(Instruction::I32Const(array_expr.elements.len() as i32));
+            ctx.emit(Instruction::I32Store(wasm_encoder::MemArg {
+                offset: 0,
+                align: 2,
+                memory_index: 0,
+            }));
+
+            let mut element_type = None;
+            for (i, elem) in array_expr.elements.iter().enumerate() {
+                ctx.emit(Instruction::LocalGet(ptr_local));
+
+                let elem_type = compile_expr(ctx, elem)?;
+                if let Some(ref t) = element_type {
+                    if *t != elem_type {
+                        return Err(anyhow!("Array elements must all have the same type"));
+                    }
+                } else {
+                    element_type = Some(elem_type.clone());
+                }
+
+                ctx.emit(Instruction::I32Store(wasm_encoder::MemArg {
+                    offset: 4 + (i as u64) * 4,
+                    align: 2,
+                    memory_index: 0,
+                }));
+            }
+
+            ctx.emit(Instruction::LocalGet(ptr_local));
+            let prim_type = match element_type.unwrap() {
+                ast::Type::Primitive(p) => p,
+                _ => return Err(anyhow!("Arrays of arrays are not supported yet")),
+            };
+            Ok(ast::Type::Array(prim_type))
+        }
         ast::Expr::Call(call_expr) => {
             let ret_type = compile_call(ctx, call_expr)?;
             ret_type.ok_or_else(|| {
@@ -686,7 +754,32 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
                 )
             })
         }
-        ast::Expr::Index(index_expr) => todo!(),
+        ast::Expr::Index(index_expr) => {
+            let obj_type = compile_expr(ctx, &index_expr.array)?;
+            let idx_type = compile_expr(ctx, &index_expr.index)?;
+            if idx_type != ast::Type::Primitive(ast::Primitive::Int) {
+                return Err(anyhow!("Array index must be an integer"));
+            }
+            let prim_type = match obj_type {
+                ast::Type::Array(p) => p,
+                _ => return Err(anyhow!("Cannot index non-array type")),
+            };
+
+            // Stack: [base_ptr, index]
+            ctx.emit(Instruction::I32Const(4));
+            ctx.emit(Instruction::I32Mul);
+            ctx.emit(Instruction::I32Const(4));
+            ctx.emit(Instruction::I32Add);
+            ctx.emit(Instruction::I32Add);
+
+            ctx.emit(Instruction::I32Load(wasm_encoder::MemArg {
+                offset: 0,
+                align: 2,
+                memory_index: 0,
+            }));
+
+            Ok(ast::Type::Primitive(prim_type))
+        }
         ast::Expr::Member(member_expr) => todo!(),
         ast::Expr::MethodCall(method_call_expr) => todo!(),
         ast::Expr::NamespaceAccess(namespace_access_expr) => todo!(),

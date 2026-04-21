@@ -17,7 +17,7 @@ pub fn run(wasm_bytes: Vec<u8>) -> Result<()> {
     })?;
     linker.func_wrap("core", "print_string", |mut caller: Caller<'_, ()>, param: i32| {
         if let Some(mem) = caller
-            .get_export("string_storage")
+            .get_export("memory")
             .and_then(|e| e.into_memory())
         {
             let data = mem.data(&caller);
