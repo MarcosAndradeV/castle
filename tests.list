@@ -6,3 +6,4 @@ cargo -q run -- tests/test_strings.cas
 cargo -q run -- tests/test_poly.cas
 cargo -q run -- tests/test_functions.cas
 cargo -q run -- tests/test_polymorphism.cas
+cargo -q run -- tests/test_arrays.cas

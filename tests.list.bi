@@ -1,4 +1,4 @@
-:i count 8
+:i count 9
 :b shell 33
 cargo -q run -- tests/test_if.cas
 :i returncode 0
@@ -68,6 +68,17 @@ cargo -q run -- tests/test_polymorphism.cas
 30
 60
 105
+
+:b stderr 0
+
+:b shell 37
+cargo -q run -- tests/test_arrays.cas
+:i returncode 0
+:b stdout 13
+10
+30
+50
+200
 
 :b stderr 0
 
