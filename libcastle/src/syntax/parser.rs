@@ -30,7 +30,7 @@ impl ModuleParser {
         });
         let mut lex = Lexer::new(source.as_str()).with_keywords(&[
             "fn", "var", "import", "if", "else", "for", "return", "in", "true", "false", "break",
-            "continue", "foreach",
+            "continue", "foreach", "rec",
         ]);
         match parse_file(name.clone(), &mut lex).success() {
             Ok(ast) => Ok(ast),
@@ -75,7 +75,12 @@ fn parse_decl<'lex>(lex: RefLexer) -> Parser<Decl, ParserError> {
     match token.kind {
         TokenKind::Keyword if token.source() == "fn" => {
             lex.next();
-            let (lex, f) = try_parse!(parse_fn(lex));
+            let mut is_rec = false;
+            if lex.peek().kind == TokenKind::Keyword && lex.peek().source() == "rec" {
+                is_rec = true;
+                lex.next();
+            }
+            let (lex, f) = try_parse!(parse_fn(lex, is_rec));
             Parser::Success(lex, Decl::Function(f))
         }
         TokenKind::Directive => {
@@ -146,11 +151,11 @@ fn parse_fn_signature<'lex>(lex: RefLexer) -> Parser<FunctionSignature, ParserEr
     Parser::Success(lex, sig)
 }
 
-fn parse_fn<'lex>(lex: RefLexer) -> Parser<FunctionDecl, ParserError> {
+fn parse_fn<'lex>(lex: RefLexer, is_rec: bool) -> Parser<FunctionDecl, ParserError> {
     let (lex, signature) = try_parse!(parse_fn_signature(lex));
     let (lex, body) = try_parse!(parse_block_stmt(lex));
 
-    let function_decl = FunctionDecl { signature, body };
+    let function_decl = FunctionDecl { is_rec, signature, body };
     Parser::Success(lex, function_decl)
 }
 

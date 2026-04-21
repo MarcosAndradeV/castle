@@ -26,6 +26,24 @@ pub enum ControlBlock {
     Else,
 }
 
+#[derive(Debug, Clone)]
+pub struct Signature {
+    pub param_types: Vec<ast::Type>,
+    pub return_type: Option<ast::Type>,
+    pub wasm_function_index: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct CoreRegistry {
+    pub functions: HashMap<String, Vec<Signature>>,
+}
+
+#[derive(Clone)]
+struct FunctionInfo {
+    index: u32,
+    return_type: ast::Type,
+}
+
 struct CompilerContext {
     module: Module,
     types: TypeSection,
@@ -37,12 +55,15 @@ struct CompilerContext {
     codes: CodeSection,
 
     main_instructions: Vec<Instruction<'static>>,
-    function_map: HashMap<String, u32>,
+    function_map: HashMap<String, FunctionInfo>,
     scopes: Vec<HashMap<String, VariableInfo>>,
     next_local_index: u32,
     local_types: Vec<ValType>,
+    string_storage: HashMap<String, u32>,
     next_data_offset: u32,
+    type_count: u32,
     control_stack: Vec<ControlBlock>,
+    core_registry: CoreRegistry,
 }
 
 impl CompilerContext {
@@ -61,8 +82,11 @@ impl CompilerContext {
             scopes: vec![HashMap::new()],
             next_local_index: 0,
             local_types: Vec::new(),
+            string_storage: HashMap::default(),
             next_data_offset: 0,
+            type_count: 0,
             control_stack: Vec::new(),
+            core_registry: CoreRegistry::default(),
         };
 
         ctx.memory.memory(wasm_encoder::MemoryType {
@@ -72,11 +96,38 @@ impl CompilerContext {
             shared: false,
             page_size_log2: None,
         });
-        ctx.exports.export("memory", ExportKind::Memory, 0);
+        ctx.exports.export("string_storage", ExportKind::Memory, 0);
 
-        ctx.add_imported_function("core", "print", [ValType::I64], []);
-        ctx.add_imported_function("core", "print_string", [ValType::I64], []);
-        ctx.add_exported_function("main", [], []);
+        ctx.memory.memory(wasm_encoder::MemoryType {
+            minimum: 1, // 1 page = 64KB
+            maximum: None,
+            memory64: true,
+            shared: false,
+            page_size_log2: None,
+        });
+        ctx.exports.export("global_memory", ExportKind::Memory, 1);
+
+        ctx.register_core_function(
+            "print",
+            "core",
+            "print_i32",
+            vec![ast::Type::Primitive(ast::Primitive::Int)],
+            None,
+        );
+        ctx.register_core_function(
+            "print",
+            "core",
+            "print_string",
+            vec![ast::Type::Primitive(ast::Primitive::String)],
+            None,
+        );
+        ctx.register_core_function(
+            "print",
+            "core",
+            "print_bool",
+            vec![ast::Type::Primitive(ast::Primitive::Bool)],
+            None,
+        );
         ctx
     }
 
@@ -121,16 +172,8 @@ impl CompilerContext {
         self.scopes.pop();
     }
 
-    fn declare_var(
-        &mut self,
-        name: String,
-        castle_type: ast::Type,
-    ) -> Result<u32, String> {
-        let wasm_type = match &castle_type {
-            ast::Type::Primitive(ast::Primitive::Bool) => ValType::I32,
-            ast::Type::Primitive(ast::Primitive::String) => ValType::I32,
-            _ => ValType::I64,
-        };
+    fn declare_var(&mut self, name: String, castle_type: ast::Type) -> Result<u32, String> {
+        let wasm_type = wasm_type(&castle_type);
 
         let scope = self.scopes.last_mut().ok_or("No active scope")?;
         if scope.contains_key(&name) {
@@ -166,7 +209,9 @@ impl CompilerContext {
         self.main_instructions.push(instr);
     }
 
-    fn build(self) -> Module {
+    fn build(mut self) -> Module {
+        self.add_exported_function("main", [], []);
+        
         let CompilerContext {
             mut module,
             types,
@@ -179,10 +224,13 @@ impl CompilerContext {
             main_instructions,
             function_map: _,
             scopes: _,
-            next_local_index,
+            next_local_index: _,
             local_types,
+            string_storage: _,
             next_data_offset: _,
+            type_count: _,
             control_stack: _,
+            core_registry: _,
         } = self;
 
         let mut local_groups = Vec::new();
@@ -219,10 +267,12 @@ impl CompilerContext {
         module
     }
 
+    #[allow(unused)]
     fn get_function_index(&self, name: &str) -> u32 {
-        self.function_map.get(name).copied().unwrap()
+        self.function_map.get(name).unwrap().index
     }
 
+    #[allow(unused)]
     fn add_imported_function<P, R>(&mut self, module_name: &str, name: &str, params: P, results: R)
     where
         P: IntoIterator<Item = ValType>,
@@ -234,7 +284,10 @@ impl CompilerContext {
         let index = self.function_map.len() as u32;
         self.imports
             .import(module_name, name, EntityType::Function(index));
-        self.function_map.insert(name.to_string(), index);
+        self.function_map.insert(name.to_string(), FunctionInfo {
+            index,
+            return_type: ast::Type::Void, // Core functions handled by registry
+        });
     }
 
     fn add_exported_function<P, R>(&mut self, name: &str, params: P, results: R)
@@ -245,11 +298,90 @@ impl CompilerContext {
         R::IntoIter: ExactSizeIterator,
     {
         self.types.ty().function(params, results);
+        let type_index = self.type_count;
+        self.type_count += 1;
+        
         let index = self.function_map.len() as u32;
-        self.functions.function(index);
+        self.functions.function(type_index);
 
         self.exports.export(name, ExportKind::Func, index);
-        self.function_map.insert(name.to_string(), index);
+        self.function_map.insert(name.to_string(), FunctionInfo {
+            index,
+            return_type: ast::Type::Void,
+        });
+    }
+
+    fn register_user_function(
+        &mut self,
+        name: &str,
+        param_types: &[ast::FunctionParameter],
+        return_type: &ast::Type,
+    ) {
+        let wasm_params: Vec<ValType> = param_types.iter().map(|p| wasm_type(&p.param_type)).collect();
+        let wasm_results: Vec<ValType> = match return_type {
+            ast::Type::Void => vec![],
+            t => vec![wasm_type(t)],
+        };
+
+        self.types.ty().function(wasm_params, wasm_results);
+        let type_index = self.type_count;
+        self.type_count += 1;
+
+        let index = self.function_map.len() as u32;
+        self.functions.function(type_index);
+        self.function_map.insert(name.to_string(), FunctionInfo {
+            index,
+            return_type: return_type.clone(),
+        });
+    }
+
+    fn register_core_function(
+        &mut self,
+        castle_name: &str,
+        module: &str,
+        export_name: &str,
+        param_types: Vec<ast::Type>,
+        return_type: Option<ast::Type>,
+    ) {
+        let wasm_params: Vec<ValType> = param_types.iter().map(wasm_type).collect();
+        let wasm_results: Vec<ValType> = match &return_type {
+            Some(t) => vec![wasm_type(t)],
+            None => vec![],
+        };
+
+        self.types.ty().function(wasm_params, wasm_results);
+        let type_index = self.type_count;
+        self.type_count += 1;
+        
+        let index = self.function_map.len() as u32;
+        self.imports
+            .import(module, export_name, EntityType::Function(type_index));
+        self.function_map.insert(export_name.to_string(), FunctionInfo {
+            index,
+            return_type: ast::Type::Void, // Handled by core_registry
+        });
+
+        let signature = Signature {
+            param_types,
+            return_type,
+            wasm_function_index: index,
+        };
+
+        self.core_registry
+            .functions
+            .entry(castle_name.to_string())
+            .or_default()
+            .push(signature);
+    }
+}
+
+fn wasm_type(castle_type: &ast::Type) -> ValType {
+    match castle_type {
+        ast::Type::Primitive(ast::Primitive::Bool) => ValType::I32,
+        ast::Type::Primitive(ast::Primitive::String) => ValType::I32, // ptr to
+        ast::Type::Primitive(ast::Primitive::Int | ast::Primitive::UInt) => ValType::I32,
+        ast::Type::Primitive(ast::Primitive::Int64 | ast::Primitive::UInt64) => ValType::I64,
+        t => todo!("Implement wasm_type for {t:?}"),
     }
 }
 
@@ -261,7 +393,66 @@ pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>, Strin
             ast::Decl::Stmt(stmt) => compile_stmt(&mut ctx, stmt)?,
             ast::Decl::Directive(token, token1) => todo!(),
             ast::Decl::Import(import_decl) => todo!(),
-            ast::Decl::Function(function_decl) => todo!(),
+            ast::Decl::Function(function_decl) => {
+                let stashed_instructions = std::mem::take(&mut ctx.main_instructions);
+                let stashed_locals = std::mem::take(&mut ctx.local_types);
+                let stashed_scopes = std::mem::take(&mut ctx.scopes);
+                let stashed_local_index = ctx.next_local_index;
+
+                ctx.scopes = vec![HashMap::new()];
+                ctx.next_local_index = 0;
+
+                for param in &function_decl.signature.parameters {
+                    ctx.declare_var(param.name.source().to_string(), param.param_type.clone())?;
+                }
+                
+                let param_count = ctx.local_types.len();
+
+                if function_decl.is_rec {
+                    ctx.register_user_function(
+                        function_decl.signature.name.source(),
+                        &function_decl.signature.parameters,
+                        &function_decl.signature.return_type,
+                    );
+                }
+
+                for stmt in &function_decl.body.stmts {
+                    compile_stmt(&mut ctx, stmt)?;
+                }
+
+                if !function_decl.is_rec {
+                    ctx.register_user_function(
+                        function_decl.signature.name.source(),
+                        &function_decl.signature.parameters,
+                        &function_decl.signature.return_type,
+                    );
+                }
+
+                let body_locals = &ctx.local_types[param_count..];
+                
+                let mut local_groups = Vec::new();
+                for ty in body_locals {
+                    if let Some((count, last_ty)) = local_groups.last_mut() {
+                        if last_ty == ty {
+                            *count += 1;
+                            continue;
+                        }
+                    }
+                    local_groups.push((1, *ty));
+                }
+
+                let mut function_body = Function::new(local_groups);
+                for instr in std::mem::take(&mut ctx.main_instructions) {
+                    function_body.instruction(&instr);
+                }
+                function_body.instruction(&Instruction::End);
+                ctx.codes.function(&function_body);
+
+                ctx.main_instructions = stashed_instructions;
+                ctx.local_types = stashed_locals;
+                ctx.scopes = stashed_scopes;
+                ctx.next_local_index = stashed_local_index;
+            }
         }
     }
 
@@ -276,11 +467,7 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
             compile_expr(ctx, expr)?;
         }
         ast::Stmt::Call(call_expr) => {
-            for argument in call_expr.arguments.iter() {
-                compile_expr(ctx, argument)?;
-            }
-            let index = ctx.get_function_index(call_expr.callee.source());
-            ctx.emit(Instruction::Call(index));
+            compile_call(ctx, call_expr)?;
         }
         ast::Stmt::Block(block_stmt) => {
             ctx.push_scope();
@@ -297,13 +484,15 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
                 rhs_type
             };
 
-            let local_idx = ctx.declare_var(
-                var_decl_stmt.name.source().to_string(),
-                final_type,
-            )?;
+            let local_idx = ctx.declare_var(var_decl_stmt.name.source().to_string(), final_type)?;
             ctx.emit(Instruction::LocalSet(local_idx));
         }
-        ast::Stmt::Return(expr) => todo!(),
+        ast::Stmt::Return(expr) => {
+            if let Some(e) = expr {
+                compile_expr(ctx, e)?;
+            }
+            ctx.emit(Instruction::Return);
+        }
         ast::Stmt::ForStmt(for_stmt) => match for_stmt {
             ast::ForStmt::ForLoop(block_stmt) => {
                 ctx.emit(Instruction::Block(wasm_encoder::BlockType::Empty));
@@ -385,7 +574,11 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
                     return Err("If condition must evaluate to a boolean".to_string());
                 }
             }
-            ast::IfStmt::IfElse { cond, true_body, false_body } => {
+            ast::IfStmt::IfElse {
+                cond,
+                true_body,
+                false_body,
+            } => {
                 let cond_type = compile_expr(ctx, cond)?;
                 if let ast::Type::Primitive(ast::Primitive::Bool) = cond_type {
                     ctx.emit(Instruction::If(wasm_encoder::BlockType::Empty));
@@ -430,30 +623,38 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
         }
         ast::Expr::String(string_literal) => {
             let src = string_literal.token.unescape();
-            let bytes = src.as_bytes();
-            let len = bytes.len() as u32;
+            if let Some(data_offset) = ctx.string_storage.get(&src).copied() {
+                ctx.emit(Instruction::I32Const(data_offset as _));
+                Ok(ast::Type::Primitive(ast::Primitive::String))
+            } else {
+                let bytes = src.as_bytes();
+                let len = bytes.len() as u32;
 
-            let mut payload = Vec::with_capacity(4 + bytes.len());
-            payload.extend_from_slice(&len.to_le_bytes());
-            payload.extend_from_slice(bytes);
+                let mut payload = Vec::with_capacity(4 + bytes.len());
+                payload.extend_from_slice(&len.to_le_bytes());
+                payload.extend_from_slice(bytes);
 
-            ctx.data.active(
-                0,
-                &wasm_encoder::ConstExpr::i32_const(ctx.next_data_offset as i32),
-                payload,
-            );
-            ctx.emit(Instruction::I64Const(ctx.next_data_offset as i64));
+                ctx.data.active(
+                    0,
+                    &wasm_encoder::ConstExpr::i32_const(ctx.next_data_offset as i32),
+                    payload,
+                );
+                ctx.emit(Instruction::I32Const(ctx.next_data_offset as _));
 
-            ctx.next_data_offset += 4 + len;
-            Ok(ast::Type::Primitive(ast::Primitive::String))
+                ctx.next_data_offset += 4 + len;
+                Ok(ast::Type::Primitive(ast::Primitive::String))
+            }
         }
         ast::Expr::Integer(integer_literal) => match integer_literal.kind {
             ast::IntegerKind::Int(i) => {
-                ctx.emit(Instruction::I64Const(i as _));
-                Ok(ast::Type::Primitive(ast::Primitive::Int64))
+                ctx.emit(Instruction::I32Const(i as _));
+                Ok(ast::Type::Primitive(ast::Primitive::Int))
             }
             ast::IntegerKind::Int64(_) => todo!(),
-            ast::IntegerKind::UInt(_) => todo!(),
+            ast::IntegerKind::UInt(i) => {
+                ctx.emit(Instruction::I32Const(i as _));
+                Ok(ast::Type::Primitive(ast::Primitive::Int))
+            }
             ast::IntegerKind::UInt64(_) => todo!(),
         },
         ast::Expr::Bool(bool_literal) => {
@@ -462,7 +663,10 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             Ok(ast::Type::Primitive(ast::Primitive::Bool))
         }
         ast::Expr::Array(array_expr) => todo!(),
-        ast::Expr::Call(call_expr) => todo!(),
+        ast::Expr::Call(call_expr) => {
+            let ret_type = compile_call(ctx, call_expr)?;
+            ret_type.ok_or_else(|| format!("Function '{}' does not return a value", call_expr.callee.source()))
+        }
         ast::Expr::Index(index_expr) => todo!(),
         ast::Expr::Member(member_expr) => todo!(),
         ast::Expr::MethodCall(method_call_expr) => todo!(),
@@ -471,61 +675,95 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
             let left_type = compile_expr(ctx, &binary_expr.left)?;
             let right_type = compile_expr(ctx, &binary_expr.right)?;
 
-            let (instr, ret_type) = match &left_type {
-                ast::Type::Primitive(prim) => match (prim, &binary_expr.op) {
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Add) => {
-                        (Instruction::I64Add, left_type.clone())
+            let (instr, ret_type) = match (&left_type, &right_type) {
+                (ast::Type::Primitive(left), ast::Type::Primitive(right)) if left == right => {
+                    match (left, &binary_expr.op) {
+                        (ast::Primitive::Int, ast::Op::Add) => {
+                            (Instruction::I32Add, left_type.clone())
+                        }
+                        (ast::Primitive::Int, ast::Op::Sub) => {
+                            (Instruction::I32Sub, left_type.clone())
+                        }
+                        (ast::Primitive::Int, ast::Op::Mul) => {
+                            (Instruction::I32Mul, left_type.clone())
+                        }
+                        (ast::Primitive::Int, ast::Op::Div) => {
+                            (Instruction::I32DivS, left_type.clone())
+                        }
+                        (ast::Primitive::Int, ast::Op::Mod) => {
+                            (Instruction::I32RemS, left_type.clone())
+                        }
+                        (ast::Primitive::UInt, ast::Op::Add) => {
+                            (Instruction::I32Add, left_type.clone())
+                        }
+                        (ast::Primitive::UInt, ast::Op::Sub) => {
+                            (Instruction::I32Sub, left_type.clone())
+                        }
+                        (ast::Primitive::UInt, ast::Op::Mul) => {
+                            (Instruction::I32Mul, left_type.clone())
+                        }
+                        (ast::Primitive::UInt, ast::Op::Div) => {
+                            (Instruction::I32DivU, left_type.clone())
+                        }
+                        (ast::Primitive::UInt, ast::Op::Mod) => {
+                            (Instruction::I32RemU, left_type.clone())
+                        }
+                        (ast::Primitive::Int, ast::Op::Eq) => (
+                            Instruction::I32Eq,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::Int, ast::Op::NotEq) => (
+                            Instruction::I32Ne,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::Int, ast::Op::Lt) => (
+                            Instruction::I32LtS,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::Int, ast::Op::LtEq) => (
+                            Instruction::I32LeS,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::Int, ast::Op::Gt) => (
+                            Instruction::I32GtS,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::Int, ast::Op::GtEq) => (
+                            Instruction::I32GeS,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::UInt, ast::Op::Eq) => (
+                            Instruction::I32Eq,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::UInt, ast::Op::NotEq) => (
+                            Instruction::I32Ne,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::UInt, ast::Op::Lt) => (
+                            Instruction::I32LtU,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::UInt, ast::Op::LtEq) => (
+                            Instruction::I32LeU,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::UInt, ast::Op::Gt) => (
+                            Instruction::I32GtU,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        (ast::Primitive::UInt, ast::Op::GtEq) => (
+                            Instruction::I32GeU,
+                            ast::Type::Primitive(ast::Primitive::Bool),
+                        ),
+                        _ => {
+                            return Err(format!(
+                                "Unsupported binary operation {:?} for type {:?}",
+                                binary_expr.op, left_type
+                            ));
+                        }
                     }
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Sub) => {
-                        (Instruction::I64Sub, left_type.clone())
-                    }
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mul) => {
-                        (Instruction::I64Mul, left_type.clone())
-                    }
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Div) => {
-                        (Instruction::I64DivS, left_type.clone())
-                    }
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Mod) => {
-                        (Instruction::I64RemS, left_type.clone())
-                    }
-
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Add) => {
-                        (Instruction::I64Add, left_type.clone())
-                    }
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Sub) => {
-                        (Instruction::I64Sub, left_type.clone())
-                    }
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mul) => {
-                        (Instruction::I64Mul, left_type.clone())
-                    }
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Div) => {
-                        (Instruction::I64DivU, left_type.clone())
-                    }
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Mod) => {
-                        (Instruction::I64RemU, left_type.clone())
-                    }
-
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Eq) => (Instruction::I64Eq, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::NotEq) => (Instruction::I64Ne, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Lt) => (Instruction::I64LtS, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::LtEq) => (Instruction::I64LeS, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::Gt) => (Instruction::I64GtS, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::Int | ast::Primitive::Int64, ast::Op::GtEq) => (Instruction::I64GeS, ast::Type::Primitive(ast::Primitive::Bool)),
-
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Eq) => (Instruction::I64Eq, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::NotEq) => (Instruction::I64Ne, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Lt) => (Instruction::I64LtU, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::LtEq) => (Instruction::I64LeU, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::Gt) => (Instruction::I64GtU, ast::Type::Primitive(ast::Primitive::Bool)),
-                    (ast::Primitive::UInt | ast::Primitive::UInt64, ast::Op::GtEq) => (Instruction::I64GeU, ast::Type::Primitive(ast::Primitive::Bool)),
-
-                    _ => {
-                        return Err(format!(
-                            "Unsupported binary operation {:?} for type {:?}",
-                            binary_expr.op, left_type
-                        ));
-                    }
-                },
+                }
                 _ => {
                     return Err(format!(
                         "Cannot perform binary operation on type {:?}",
@@ -554,5 +792,53 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
                 Err("Assignment to non-identifier not yet supported".to_string())
             }
         }
+    }
+}
+
+fn compile_call(
+    ctx: &mut CompilerContext,
+    call_expr: &ast::CallExpr,
+) -> Result<Option<ast::Type>, String> {
+    let mut arg_types = Vec::new();
+    for argument in call_expr.arguments.iter() {
+        arg_types.push(compile_expr(ctx, argument)?);
+    }
+
+    let callee_name = call_expr.callee.source();
+
+    let mut matched_index = None;
+    let mut matched_return = None;
+
+    if let Some(signatures) = ctx.core_registry.functions.get(callee_name) {
+        for sig in signatures {
+            if sig.param_types == arg_types {
+                matched_index = Some(sig.wasm_function_index);
+                matched_return = sig.return_type.clone();
+                break;
+            }
+        }
+    }
+
+    if let Some(idx) = matched_index {
+        ctx.emit(Instruction::Call(idx));
+        return Ok(matched_return);
+    }
+
+    if ctx.core_registry.functions.contains_key(callee_name) {
+        return Err(format!(
+            "Function '{}' does not support arguments of type {:?}",
+            callee_name, arg_types
+        ));
+    }
+
+    if let Some(info) = ctx.function_map.get(callee_name).cloned() {
+        ctx.emit(Instruction::Call(info.index));
+        if info.return_type == ast::Type::Void {
+            Ok(None)
+        } else {
+            Ok(Some(info.return_type))
+        }
+    } else {
+        Err(format!("Unknown function '{}'", callee_name))
     }
 }

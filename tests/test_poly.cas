@@ -1,0 +1,8 @@
+var count = 10;
+print(count); // Should resolve to print_i64
+
+var msg = "Hello from polymorphic core!";
+print(msg); // Should resolve to print_string
+
+var flag = true;
+print(flag); // Should resolve to print_bool

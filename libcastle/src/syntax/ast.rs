@@ -12,7 +12,7 @@ pub enum Primitive {
     Bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
     Void,
     Primitive(Primitive),
@@ -98,6 +98,7 @@ pub struct FunctionSignature {
 
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
+    pub is_rec: bool,
     pub signature: FunctionSignature,
     pub body: BlockStmt,
 }

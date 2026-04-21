@@ -1,0 +1,7 @@
+cargo -q run -- tests/test_if.cas
+cargo -q run -- tests/test_locals.cas
+cargo -q run -- tests/test_locals_error.cas
+cargo -q run -- tests/test_loops.cas
+cargo -q run -- tests/test_strings.cas
+cargo -q run -- tests/test_poly.cas
+cargo -q run -- tests/test_functions.cas

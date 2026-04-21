@@ -1,2 +1,0 @@
-var message string = "Hello from Castle!";
-print_string(message);
