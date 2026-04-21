@@ -29,19 +29,13 @@ pub enum ControlBlock {
 #[derive(Debug, Clone)]
 pub struct Signature {
     pub param_types: Vec<ast::Type>,
-    pub return_type: Option<ast::Type>,
+    pub return_type: ast::Type,
     pub wasm_function_index: u32,
 }
 
 #[derive(Debug, Default)]
-pub struct CoreRegistry {
+pub struct Registry {
     pub functions: HashMap<String, Vec<Signature>>,
-}
-
-#[derive(Clone)]
-struct FunctionInfo {
-    index: u32,
-    return_type: ast::Type,
 }
 
 struct CompilerContext {
@@ -55,15 +49,15 @@ struct CompilerContext {
     codes: CodeSection,
 
     main_instructions: Vec<Instruction<'static>>,
-    function_map: HashMap<String, FunctionInfo>,
     scopes: Vec<HashMap<String, VariableInfo>>,
     next_local_index: u32,
     local_types: Vec<ValType>,
     string_storage: HashMap<String, u32>,
     next_data_offset: u32,
     type_count: u32,
+    function_count: u32,
     control_stack: Vec<ControlBlock>,
-    core_registry: CoreRegistry,
+    registry: Registry,
 }
 
 impl CompilerContext {
@@ -78,15 +72,15 @@ impl CompilerContext {
             imports: ImportSection::new(),
             codes: CodeSection::new(),
             main_instructions: Vec::new(),
-            function_map: HashMap::new(),
             scopes: vec![HashMap::new()],
             next_local_index: 0,
             local_types: Vec::new(),
             string_storage: HashMap::default(),
             next_data_offset: 0,
             type_count: 0,
+            function_count: 0,
             control_stack: Vec::new(),
-            core_registry: CoreRegistry::default(),
+            registry: Registry::default(),
         };
 
         ctx.memory.memory(wasm_encoder::MemoryType {
@@ -112,21 +106,21 @@ impl CompilerContext {
             "core",
             "print_i32",
             vec![ast::Type::Primitive(ast::Primitive::Int)],
-            None,
+            ast::Type::Void,
         );
         ctx.register_core_function(
             "print",
             "core",
             "print_string",
             vec![ast::Type::Primitive(ast::Primitive::String)],
-            None,
+            ast::Type::Void,
         );
         ctx.register_core_function(
             "print",
             "core",
             "print_bool",
             vec![ast::Type::Primitive(ast::Primitive::Bool)],
-            None,
+            ast::Type::Void,
         );
         ctx
     }
@@ -222,15 +216,15 @@ impl CompilerContext {
             imports,
             mut codes,
             main_instructions,
-            function_map: _,
             scopes: _,
             next_local_index: _,
             local_types,
             string_storage: _,
             next_data_offset: _,
             type_count: _,
+            function_count: _,
             control_stack: _,
-            core_registry: _,
+            registry: _,
         } = self;
 
         let mut local_groups = Vec::new();
@@ -269,7 +263,7 @@ impl CompilerContext {
 
     #[allow(unused)]
     fn get_function_index(&self, name: &str) -> u32 {
-        self.function_map.get(name).unwrap().index
+        self.registry.functions.get(name).unwrap()[0].wasm_function_index
     }
 
     #[allow(unused)]
@@ -281,13 +275,13 @@ impl CompilerContext {
         R::IntoIter: ExactSizeIterator,
     {
         self.types.ty().function(params, results);
-        let index = self.function_map.len() as u32;
+        let type_index = self.type_count;
+        self.type_count += 1;
+        
+        let index = self.function_count;
+        self.function_count += 1;
         self.imports
-            .import(module_name, name, EntityType::Function(index));
-        self.function_map.insert(name.to_string(), FunctionInfo {
-            index,
-            return_type: ast::Type::Void, // Core functions handled by registry
-        });
+            .import(module_name, name, EntityType::Function(type_index));
     }
 
     fn add_exported_function<P, R>(&mut self, name: &str, params: P, results: R)
@@ -301,14 +295,11 @@ impl CompilerContext {
         let type_index = self.type_count;
         self.type_count += 1;
         
-        let index = self.function_map.len() as u32;
+        let index = self.function_count;
+        self.function_count += 1;
         self.functions.function(type_index);
 
         self.exports.export(name, ExportKind::Func, index);
-        self.function_map.insert(name.to_string(), FunctionInfo {
-            index,
-            return_type: ast::Type::Void,
-        });
     }
 
     fn register_user_function(
@@ -327,11 +318,15 @@ impl CompilerContext {
         let type_index = self.type_count;
         self.type_count += 1;
 
-        let index = self.function_map.len() as u32;
+        let index = self.function_count;
+        self.function_count += 1;
         self.functions.function(type_index);
-        self.function_map.insert(name.to_string(), FunctionInfo {
-            index,
+        
+        let param_types_owned = param_types.iter().map(|p| p.param_type.clone()).collect();
+        self.registry.functions.entry(name.to_string()).or_default().push(Signature {
+            param_types: param_types_owned,
             return_type: return_type.clone(),
+            wasm_function_index: index,
         });
     }
 
@@ -341,25 +336,22 @@ impl CompilerContext {
         module: &str,
         export_name: &str,
         param_types: Vec<ast::Type>,
-        return_type: Option<ast::Type>,
+        return_type: ast::Type,
     ) {
         let wasm_params: Vec<ValType> = param_types.iter().map(wasm_type).collect();
-        let wasm_results: Vec<ValType> = match &return_type {
-            Some(t) => vec![wasm_type(t)],
-            None => vec![],
+        let wasm_results: Vec<ValType> = match return_type {
+            ast::Type::Void => vec![],
+            ref t => vec![wasm_type(t)],
         };
 
         self.types.ty().function(wasm_params, wasm_results);
         let type_index = self.type_count;
         self.type_count += 1;
         
-        let index = self.function_map.len() as u32;
+        let index = self.function_count;
+        self.function_count += 1;
         self.imports
             .import(module, export_name, EntityType::Function(type_index));
-        self.function_map.insert(export_name.to_string(), FunctionInfo {
-            index,
-            return_type: ast::Type::Void, // Handled by core_registry
-        });
 
         let signature = Signature {
             param_types,
@@ -367,7 +359,7 @@ impl CompilerContext {
             wasm_function_index: index,
         };
 
-        self.core_registry
+        self.registry
             .functions
             .entry(castle_name.to_string())
             .or_default()
@@ -809,11 +801,11 @@ fn compile_call(
     let mut matched_index = None;
     let mut matched_return = None;
 
-    if let Some(signatures) = ctx.core_registry.functions.get(callee_name) {
+    if let Some(signatures) = ctx.registry.functions.get(callee_name) {
         for sig in signatures {
             if sig.param_types == arg_types {
                 matched_index = Some(sig.wasm_function_index);
-                matched_return = sig.return_type.clone();
+                matched_return = Some(sig.return_type.clone());
                 break;
             }
         }
@@ -821,24 +813,20 @@ fn compile_call(
 
     if let Some(idx) = matched_index {
         ctx.emit(Instruction::Call(idx));
-        return Ok(matched_return);
+        let ret = matched_return.unwrap();
+        if ret == ast::Type::Void {
+            return Ok(None);
+        } else {
+            return Ok(Some(ret));
+        }
     }
 
-    if ctx.core_registry.functions.contains_key(callee_name) {
+    if ctx.registry.functions.contains_key(callee_name) {
         return Err(format!(
             "Function '{}' does not support arguments of type {:?}",
             callee_name, arg_types
         ));
     }
 
-    if let Some(info) = ctx.function_map.get(callee_name).cloned() {
-        ctx.emit(Instruction::Call(info.index));
-        if info.return_type == ast::Type::Void {
-            Ok(None)
-        } else {
-            Ok(Some(info.return_type))
-        }
-    } else {
-        Err(format!("Unknown function '{}'", callee_name))
-    }
+    Err(format!("Unknown function '{}'", callee_name))
 }

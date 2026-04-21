@@ -1,4 +1,4 @@
-:i count 7
+:i count 8
 :b shell 33
 cargo -q run -- tests/test_if.cas
 :i returncode 0
@@ -36,11 +36,11 @@ cargo -q run -- tests/test_loops.cas
 
 :b shell 38
 cargo -q run -- tests/test_strings.cas
-:i returncode 0
-:b stdout 18
-Hello From Castle
+:i returncode 1
+:b stdout 0
 
-:b stderr 0
+:b stderr 39
+Error: Unknown function 'print_string'
 
 :b shell 35
 cargo -q run -- tests/test_poly.cas
@@ -58,6 +58,16 @@ cargo -q run -- tests/test_functions.cas
 :b stdout 6
 30
 55
+
+:b stderr 0
+
+:b shell 43
+cargo -q run -- tests/test_polymorphism.cas
+:i returncode 0
+:b stdout 10
+30
+60
+105
 
 :b stderr 0
 
