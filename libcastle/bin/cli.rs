@@ -18,7 +18,7 @@ fn main() -> Result<()> {
 
     let module = ModuleParser::run(input_path.into())?;
 
-    let wasm_bytes = compiler::compile_wasm_module(&module).map_err(|e| anyhow::anyhow!(e))?;
+    let wasm_bytes = compiler::compile_wasm_module(&module)?;
 
     if false && cfg!(debug_assertions) {
         std::fs::write("output.wasm", &wasm_bytes).expect("Failed to write to disk");

@@ -6,6 +6,9 @@ use wasm_encoder::{
     ImportSection, Instruction, MemorySection, Module, TypeSection, ValType,
 };
 
+use anyhow::Result;
+use anyhow::anyhow;
+
 use crate::syntax::ast;
 
 #[allow(unused)]
@@ -133,7 +136,7 @@ impl CompilerContext {
         self.control_stack.pop()
     }
 
-    fn find_loop_depth(&self) -> Result<u32, String> {
+    fn find_loop_depth(&self) -> Result<u32> {
         let mut depth = 0;
         for block in self.control_stack.iter().rev() {
             if *block == ControlBlock::Loop {
@@ -141,10 +144,10 @@ impl CompilerContext {
             }
             depth += 1;
         }
-        Err("continue statement outside of a loop".to_string())
+        Err(anyhow!("continue statement outside of a loop"))
     }
 
-    fn find_break_depth(&self) -> Result<u32, String> {
+    fn find_break_depth(&self) -> Result<u32> {
         let mut depth = 0;
         let mut loop_found = false;
         for block in self.control_stack.iter().rev() {
@@ -155,7 +158,7 @@ impl CompilerContext {
             }
             depth += 1;
         }
-        Err("break statement outside of a loop".to_string())
+        Err(anyhow!("break statement outside of a loop"))
     }
 
     fn push_scope(&mut self) {
@@ -166,12 +169,12 @@ impl CompilerContext {
         self.scopes.pop();
     }
 
-    fn declare_var(&mut self, name: String, castle_type: ast::Type) -> Result<u32, String> {
+    fn declare_var(&mut self, name: String, castle_type: ast::Type) -> Result<u32> {
         let wasm_type = wasm_type(&castle_type);
 
-        let scope = self.scopes.last_mut().ok_or("No active scope")?;
+        let scope = self.scopes.last_mut().ok_or(anyhow!("No active scope"))?;
         if scope.contains_key(&name) {
-            return Err(format!(
+            return Err(anyhow!(
                 "Variable '{}' already declared in this scope",
                 name
             ));
@@ -205,7 +208,7 @@ impl CompilerContext {
 
     fn build(mut self) -> Module {
         self.add_exported_function("main", [], []);
-        
+
         let CompilerContext {
             mut module,
             types,
@@ -277,7 +280,7 @@ impl CompilerContext {
         self.types.ty().function(params, results);
         let type_index = self.type_count;
         self.type_count += 1;
-        
+
         let index = self.function_count;
         self.function_count += 1;
         self.imports
@@ -294,7 +297,7 @@ impl CompilerContext {
         self.types.ty().function(params, results);
         let type_index = self.type_count;
         self.type_count += 1;
-        
+
         let index = self.function_count;
         self.function_count += 1;
         self.functions.function(type_index);
@@ -307,8 +310,11 @@ impl CompilerContext {
         name: &str,
         param_types: &[ast::FunctionParameter],
         return_type: &ast::Type,
-    ) {
-        let wasm_params: Vec<ValType> = param_types.iter().map(|p| wasm_type(&p.param_type)).collect();
+    ) -> Result<()> {
+        let wasm_params: Vec<ValType> = param_types
+            .iter()
+            .map(|p| wasm_type(&p.param_type))
+            .collect();
         let wasm_results: Vec<ValType> = match return_type {
             ast::Type::Void => vec![],
             t => vec![wasm_type(t)],
@@ -321,13 +327,29 @@ impl CompilerContext {
         let index = self.function_count;
         self.function_count += 1;
         self.functions.function(type_index);
-        
+
         let param_types_owned = param_types.iter().map(|p| p.param_type.clone()).collect();
-        self.registry.functions.entry(name.to_string()).or_default().push(Signature {
-            param_types: param_types_owned,
-            return_type: return_type.clone(),
-            wasm_function_index: index,
-        });
+        if let Some(signatures) = self.registry.functions.get(name) {
+            for sig in signatures {
+                if sig.param_types == param_types_owned {
+                    return Err(anyhow!(
+                        "Function '{}' already defined with this signature {:?}",
+                        name,
+                        param_types_owned
+                    ));
+                }
+            }
+        }
+        self.registry
+            .functions
+            .entry(name.to_string())
+            .or_default()
+            .push(Signature {
+                param_types: param_types_owned,
+                return_type: return_type.clone(),
+                wasm_function_index: index,
+            });
+        Ok(())
     }
 
     fn register_core_function(
@@ -347,7 +369,7 @@ impl CompilerContext {
         self.types.ty().function(wasm_params, wasm_results);
         let type_index = self.type_count;
         self.type_count += 1;
-        
+
         let index = self.function_count;
         self.function_count += 1;
         self.imports
@@ -377,7 +399,7 @@ fn wasm_type(castle_type: &ast::Type) -> ValType {
     }
 }
 
-pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>, String> {
+pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>> {
     let mut ctx = CompilerContext::new();
 
     for decl in &ast_module.decls {
@@ -397,7 +419,7 @@ pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>, Strin
                 for param in &function_decl.signature.parameters {
                     ctx.declare_var(param.name.source().to_string(), param.param_type.clone())?;
                 }
-                
+
                 let param_count = ctx.local_types.len();
 
                 if function_decl.is_rec {
@@ -405,7 +427,7 @@ pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>, Strin
                         function_decl.signature.name.source(),
                         &function_decl.signature.parameters,
                         &function_decl.signature.return_type,
-                    );
+                    )?;
                 }
 
                 for stmt in &function_decl.body.stmts {
@@ -417,11 +439,11 @@ pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>, Strin
                         function_decl.signature.name.source(),
                         &function_decl.signature.parameters,
                         &function_decl.signature.return_type,
-                    );
+                    )?;
                 }
 
                 let body_locals = &ctx.local_types[param_count..];
-                
+
                 let mut local_groups = Vec::new();
                 for ty in body_locals {
                     if let Some((count, last_ty)) = local_groups.last_mut() {
@@ -452,7 +474,7 @@ pub fn compile_wasm_module(ast_module: &ast::AstModule) -> Result<Vec<u8>, Strin
     Ok(wasm_bytes)
 }
 
-fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), String> {
+fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<()> {
     match stmt {
         ast::Stmt::Directive(directive) => todo!(),
         ast::Stmt::ExprStmt(expr) => {
@@ -533,7 +555,7 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
                     ctx.emit(Instruction::End);
                     ctx.pop_control();
                 } else {
-                    return Err("For loop condition must evaluate to a boolean".to_string());
+                    return Err(anyhow!("For loop condition must evaluate to a boolean"));
                 }
             }
             ast::ForStmt::ForEach(_) => todo!(),
@@ -563,7 +585,7 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
                     ctx.emit(Instruction::End);
                     ctx.pop_control();
                 } else {
-                    return Err("If condition must evaluate to a boolean".to_string());
+                    return Err(anyhow!("If condition must evaluate to a boolean"));
                 }
             }
             ast::IfStmt::IfElse {
@@ -592,7 +614,7 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
                     ctx.emit(Instruction::End);
                     ctx.pop_control();
                 } else {
-                    return Err("If condition must evaluate to a boolean".to_string());
+                    return Err(anyhow!("If condition must evaluate to a boolean"));
                 }
             }
         },
@@ -600,14 +622,14 @@ fn compile_stmt(ctx: &mut CompilerContext, stmt: &ast::Stmt) -> Result<(), Strin
     Ok(())
 }
 
-fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::Type, String> {
+fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::Type> {
     match argument {
         ast::Expr::Identifier(identifier) => {
             let name = identifier.token.source();
             let (local_index, castle_type) = {
                 let info = ctx
                     .resolve_var(name)
-                    .ok_or_else(|| format!("Undeclared variable: {}", name))?;
+                    .ok_or_else(|| anyhow!("Undeclared variable: {}", name))?;
                 (info.local_index, info.castle_type.clone())
             };
             ctx.emit(Instruction::LocalGet(local_index));
@@ -657,7 +679,12 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
         ast::Expr::Array(array_expr) => todo!(),
         ast::Expr::Call(call_expr) => {
             let ret_type = compile_call(ctx, call_expr)?;
-            ret_type.ok_or_else(|| format!("Function '{}' does not return a value", call_expr.callee.source()))
+            ret_type.ok_or_else(|| {
+                anyhow!(
+                    "Function '{}' does not return a value",
+                    call_expr.callee.source()
+                )
+            })
         }
         ast::Expr::Index(index_expr) => todo!(),
         ast::Expr::Member(member_expr) => todo!(),
@@ -749,15 +776,16 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
                             ast::Type::Primitive(ast::Primitive::Bool),
                         ),
                         _ => {
-                            return Err(format!(
+                            return Err(anyhow!(
                                 "Unsupported binary operation {:?} for type {:?}",
-                                binary_expr.op, left_type
+                                binary_expr.op,
+                                left_type
                             ));
                         }
                     }
                 }
                 _ => {
-                    return Err(format!(
+                    return Err(anyhow!(
                         "Cannot perform binary operation on type {:?}",
                         left_type
                     ));
@@ -775,22 +803,19 @@ fn compile_expr(ctx: &mut CompilerContext, argument: &ast::Expr) -> Result<ast::
                 let (local_index, castle_type) = {
                     let info = ctx
                         .resolve_var(name)
-                        .ok_or_else(|| format!("Undeclared variable: {}", name))?;
+                        .ok_or_else(|| anyhow!("Undeclared variable: {}", name))?;
                     (info.local_index, info.castle_type.clone())
                 };
                 ctx.emit(Instruction::LocalSet(local_index));
                 Ok(castle_type)
             } else {
-                Err("Assignment to non-identifier not yet supported".to_string())
+                Err(anyhow!("Assignment to non-identifier not yet supported"))
             }
         }
     }
 }
 
-fn compile_call(
-    ctx: &mut CompilerContext,
-    call_expr: &ast::CallExpr,
-) -> Result<Option<ast::Type>, String> {
+fn compile_call(ctx: &mut CompilerContext, call_expr: &ast::CallExpr) -> Result<Option<ast::Type>> {
     let mut arg_types = Vec::new();
     for argument in call_expr.arguments.iter() {
         arg_types.push(compile_expr(ctx, argument)?);
@@ -822,11 +847,12 @@ fn compile_call(
     }
 
     if ctx.registry.functions.contains_key(callee_name) {
-        return Err(format!(
+        return Err(anyhow!(
             "Function '{}' does not support arguments of type {:?}",
-            callee_name, arg_types
+            callee_name,
+            arg_types
         ));
     }
 
-    Err(format!("Unknown function '{}'", callee_name))
+    Err(anyhow!("Unknown function '{}'", callee_name))
 }
